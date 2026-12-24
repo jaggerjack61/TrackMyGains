@@ -77,11 +77,13 @@ Native features such as the Android APK downloader require a development or prev
 
 ### Install the Android preview
 
-The repository contains [TrackMyGains-preview-20260928.apk](TrackMyGains-preview-20260928.apk). Download it onto your Android device and open it to install, or use a connected device:
+Download [TrackMyGains-preview-20261224.apk](TrackMyGains-preview-20261224.apk) on your Android device and open it to install. To install over USB, run the following command.
 
 ```sh
-adb install -r TrackMyGains-preview-20260928.apk
+adb install -r TrackMyGains-preview-20261224.apk
 ```
+
+This preview uses a local Android signing key. Android cannot install it over an older Expo-signed preview. Before switching, use **Settings → Export database** to save a backup outside the app and confirm your data has synced. Uninstalling erases the app's local data. Future in-place updates require the same package name and signing key.
 
 ## Usage
 

@@ -22,7 +22,7 @@
       "edgeToEdgeEnabled": true,
       "predictiveBackGestureEnabled": false,
       "package": "com.jaggerjack61.TrackMyGains",
-      "versionCode": 2,
+      "versionCode": 3,
       "permissions": [
         "android.permission.REQUEST_INSTALL_PACKAGES",
         "android.permission.POST_NOTIFICATIONS"
@@ -48,7 +48,7 @@
     },
     "extra": {
       "router": {},
-      "apkVersionDate": "20260928",
+      "apkVersionDate": "20261224",
       "eas": {
         "projectId": "8b463f27-7a4e-43cd-aecf-720f304955d1"
       }

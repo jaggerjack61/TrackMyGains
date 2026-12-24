@@ -13,6 +13,8 @@ export const SYNC_COLLECTIONS = [
 
 export type SyncCollectionName = (typeof SYNC_COLLECTIONS)[number];
 
+export type SyncSelection = ReadonlyMap<SyncCollectionName, ReadonlySet<string>>;
+
 export type SyncRecord = Record<string, unknown> & {
   sync_id: string;
   last_modified?: string;

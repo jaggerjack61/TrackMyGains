@@ -1,3 +1,4 @@
+import { forEachSyncBatch } from './sync-batches';
 import {
   SYNC_COLLECTIONS,
   SYNC_RELATIONSHIPS,
@@ -145,58 +146,63 @@ export const deduplicateRemoteDietDays = (
   };
 };
 
-export const reconcileCollection = (
+export const reconcileCollection = async (
   collectionName: SyncCollectionName,
   localRecords: SyncRecord[],
   remoteChanges: SyncRecord[],
   pendingSyncIds: ReadonlySet<string>,
   tombstonedSyncIds: ReadonlySet<string>,
-): CollectionReconciliation => {
-  const localBySyncId = new Map(
-    localRecords.map(record => [record.sync_id, record]),
-  );
-  const remoteBySyncId = new Map(
-    remoteChanges.map(record => [record.sync_id, record]),
-  );
+): Promise<CollectionReconciliation> => {
+  const localBySyncId = new Map<string, SyncRecord>();
+  const pendingOnly = new Set(pendingSyncIds);
   const push: SyncRecord[] = [];
   const pull: SyncRecord[] = [];
   const conflictLosers: SyncRecord[] = [];
   let conflicts = 0;
 
-  for (const remoteRecord of remoteChanges) {
-    if (tombstonedSyncIds.has(remoteRecord.sync_id)) continue;
-    const localRecord = localBySyncId.get(remoteRecord.sync_id);
-    if (!localRecord) {
-      pull.push(remoteRecord);
-      continue;
-    }
+  await forEachSyncBatch(localRecords, batch => {
+    for (const record of batch) localBySyncId.set(record.sync_id, record);
+  });
 
-    if (!pendingSyncIds.has(remoteRecord.sync_id)) {
-      if (recordsDiffer(collectionName, localRecord, remoteRecord)) {
+  await forEachSyncBatch(remoteChanges, batch => {
+    for (const remoteRecord of batch) {
+      pendingOnly.delete(remoteRecord.sync_id);
+      if (tombstonedSyncIds.has(remoteRecord.sync_id)) continue;
+      const localRecord = localBySyncId.get(remoteRecord.sync_id);
+      if (!localRecord) {
         pull.push(remoteRecord);
+        continue;
       }
-      continue;
-    }
 
-    const localTime = normalizeTimestamp(localRecord.last_modified);
-    const remoteTime = normalizeTimestamp(remoteRecord.last_modified);
-    if (localTime > remoteTime) {
-      push.push(localRecord);
-      continue;
-    }
+      if (!pendingSyncIds.has(remoteRecord.sync_id)) {
+        if (recordsDiffer(collectionName, localRecord, remoteRecord)) {
+          pull.push(remoteRecord);
+        }
+        continue;
+      }
 
-    if (recordsDiffer(collectionName, localRecord, remoteRecord)) {
-      conflicts += 1;
-      pull.push(remoteRecord);
-      conflictLosers.push(localRecord);
-    }
-  }
+      const localTime = normalizeTimestamp(localRecord.last_modified);
+      const remoteTime = normalizeTimestamp(remoteRecord.last_modified);
+      if (localTime > remoteTime) {
+        push.push(localRecord);
+        continue;
+      }
 
-  for (const syncId of pendingSyncIds) {
-    if (tombstonedSyncIds.has(syncId) || remoteBySyncId.has(syncId)) continue;
-    const localRecord = localBySyncId.get(syncId);
-    if (localRecord) push.push(localRecord);
-  }
+      if (recordsDiffer(collectionName, localRecord, remoteRecord)) {
+        conflicts += 1;
+        pull.push(remoteRecord);
+        conflictLosers.push(localRecord);
+      }
+    }
+  });
+
+  await forEachSyncBatch([...pendingOnly], batch => {
+    for (const syncId of batch) {
+      if (tombstonedSyncIds.has(syncId)) continue;
+      const localRecord = localBySyncId.get(syncId);
+      if (localRecord) push.push(localRecord);
+    }
+  });
 
   return { conflicts, pull, push, conflictLosers };
 };

@@ -1,6 +1,7 @@
 import type {
   SyncConflictRecord,
   SyncOutboxEntry,
+  SyncSelection,
   SyncTombstone,
 } from './sync-records';
 
@@ -106,7 +107,7 @@ export interface CycleCompound extends SyncIdentity {
 }
 
 export declare const initDatabase: () => Promise<void>;
-export declare const getAllDataForSync: () => Promise<{
+export declare const getAllDataForSync: (selection?: SyncSelection) => Promise<{
   weights: (Record<string, any> & { id: number } & SyncIdentity)[];
   routines: (Record<string, any> & { id: number } & SyncIdentity)[];
   workouts: (Record<string, any> & { id: number } & SyncIdentity)[];
@@ -119,7 +120,7 @@ export declare const getAllDataForSync: () => Promise<{
   cycleCompounds: (Record<string, any> & { id: number } & SyncIdentity)[];
 }>;
 export declare const addWeight: (weight: number, date: string) => Promise<void>;
-export declare const getWeights: () => Promise<WeightRecord[]>;
+export declare const getWeights: (limit?: number) => Promise<WeightRecord[]>;
 export declare const deleteWeight: (id: number) => Promise<void>;
 
 // Routines

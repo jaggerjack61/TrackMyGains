@@ -6,6 +6,7 @@ import * as Sharing from "expo-sharing";
 import * as SQLite from "expo-sqlite";
 import { Platform } from "react-native";
 
+import { forEachSyncBatch } from "./sync-batches";
 import {
   SYNC_COLLECTIONS,
   SYNC_RELATIONSHIPS,
@@ -14,6 +15,7 @@ import {
   type SyncCollectionName,
   type SyncConflictRecord,
   type SyncOutboxEntry,
+  type SyncSelection,
   type SyncTombstone,
 } from "@/services/sync-records";
 
@@ -541,59 +543,70 @@ export const initDatabase = async () => {
         );
       }
 
-      // Merge any legacy duplicate diet days before enforcing calendar-day uniqueness.
-      await db.execAsync(`
-        INSERT INTO sync_tombstones (collection_name, sync_id, deleted_at)
-        SELECT 'daily_logs', duplicate.sync_id,
-               STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'now')
-        FROM daily_logs duplicate
-        WHERE duplicate.sync_id != (
-          SELECT MIN(candidate.sync_id)
-          FROM daily_logs candidate
-          WHERE candidate.diet_id = duplicate.diet_id
-            AND candidate.date = duplicate.date
-        )
-        ON CONFLICT(collection_name, sync_id) DO UPDATE SET
-          deleted_at = excluded.deleted_at;
+      const dailyLogIndex = await db.getFirstAsync<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_daily_logs_unique_date'",
+      );
+      if (!dailyLogIndex) {
+        await db.execAsync(`
+          INSERT INTO sync_tombstones (collection_name, sync_id, deleted_at)
+          SELECT 'daily_logs', duplicate.sync_id,
+                 STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'now')
+          FROM daily_logs duplicate
+          WHERE duplicate.sync_id != (
+            SELECT MIN(candidate.sync_id)
+            FROM daily_logs candidate
+            WHERE candidate.diet_id = duplicate.diet_id
+              AND candidate.date = duplicate.date
+          )
+          ON CONFLICT(collection_name, sync_id) DO UPDATE SET
+            deleted_at = excluded.deleted_at;
 
-        INSERT INTO sync_outbox (collection_name, sync_id, operation, changed_at)
-        SELECT 'daily_logs', duplicate.sync_id, 'delete',
-               STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'now')
-        FROM daily_logs duplicate
-        WHERE duplicate.sync_id != (
-          SELECT MIN(candidate.sync_id)
-          FROM daily_logs candidate
-          WHERE candidate.diet_id = duplicate.diet_id
-            AND candidate.date = duplicate.date
-        )
-        ON CONFLICT(collection_name, sync_id) DO UPDATE SET
-          operation = 'delete',
-          changed_at = excluded.changed_at;
+          INSERT INTO sync_outbox (collection_name, sync_id, operation, changed_at)
+          SELECT 'daily_logs', duplicate.sync_id, 'delete',
+                 STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'now')
+          FROM daily_logs duplicate
+          WHERE duplicate.sync_id != (
+            SELECT MIN(candidate.sync_id)
+            FROM daily_logs candidate
+            WHERE candidate.diet_id = duplicate.diet_id
+              AND candidate.date = duplicate.date
+          )
+          ON CONFLICT(collection_name, sync_id) DO UPDATE SET
+            operation = 'delete',
+            changed_at = excluded.changed_at;
 
-        UPDATE meals
-        SET daily_log_id = (
-          SELECT matching.id
-          FROM daily_logs current
-          JOIN daily_logs matching
-            ON matching.diet_id = current.diet_id
-           AND matching.date = current.date
-          WHERE current.id = meals.daily_log_id
-          ORDER BY matching.sync_id ASC
-          LIMIT 1
-        )
-        WHERE daily_log_id IN (SELECT id FROM daily_logs);
+          UPDATE meals
+          SET daily_log_id = (
+            SELECT matching.id
+            FROM daily_logs current
+            JOIN daily_logs matching
+              ON matching.diet_id = current.diet_id
+             AND matching.date = current.date
+            WHERE current.id = meals.daily_log_id
+            ORDER BY matching.sync_id ASC
+            LIMIT 1
+          )
+          WHERE daily_log_id IN (
+            SELECT duplicate.id FROM daily_logs duplicate
+            WHERE duplicate.sync_id != (
+              SELECT MIN(candidate.sync_id) FROM daily_logs candidate
+              WHERE candidate.diet_id = duplicate.diet_id
+                AND candidate.date = duplicate.date
+            )
+          );
 
-        DELETE FROM daily_logs
-        WHERE sync_id != (
-          SELECT MIN(candidate.sync_id)
-          FROM daily_logs candidate
-          WHERE candidate.diet_id = daily_logs.diet_id
-            AND candidate.date = daily_logs.date
-        );
+          DELETE FROM daily_logs
+          WHERE sync_id != (
+            SELECT MIN(candidate.sync_id)
+            FROM daily_logs candidate
+            WHERE candidate.diet_id = daily_logs.diet_id
+              AND candidate.date = daily_logs.date
+          );
 
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_daily_logs_unique_date
-          ON daily_logs(diet_id, date);
-      `);
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_daily_logs_unique_date
+            ON daily_logs(diet_id, date);
+        `);
+      }
 
       for (const collectionName of SYNC_COLLECTIONS) {
         const table = TABLE_BY_COLLECTION[collectionName];
@@ -779,10 +792,11 @@ export const addWeight = async (weight: number, date: string) => {
   );
 };
 
-export const getWeights = async () => {
+export const getWeights = async (limit = -1) => {
   return await queryAll<{ id: number; weight: number; date: string }>(
     "Error getting weights:",
-    "SELECT * FROM weights ORDER BY date DESC",
+    "SELECT * FROM weights ORDER BY date DESC LIMIT ?",
+    limit,
   );
 };
 
@@ -1533,58 +1547,68 @@ export const getDailyLogsWithStats = async (dietId: number) => {
   );
 };
 
-export const getAllDataForSync = async () => {
-  return await queueDatabaseOperation(async () => {
-    const database = await requireDatabase();
-    const weights = await database.getAllAsync<any>("SELECT * FROM weights");
-    const routines = await database.getAllAsync<any>("SELECT * FROM routines");
-    const workouts = await database.getAllAsync<any>(`
-      SELECT w.*, r.sync_id AS routine_sync_id
-      FROM workouts w
-      JOIN routines r ON r.id = w.routine_id
-    `);
-    const exercises = await database.getAllAsync<any>(`
-      SELECT e.*, w.sync_id AS workout_sync_id
-      FROM exercises e
-      JOIN workouts w ON w.id = e.workout_id
-    `);
-    const exerciseLogs = await database.getAllAsync<any>(`
-      SELECT el.*, e.sync_id AS exercise_sync_id
-      FROM exercise_logs el
-      JOIN exercises e ON e.id = el.exercise_id
-    `);
-    const diets = await database.getAllAsync<any>("SELECT * FROM diets");
-    const dailyLogs = await database.getAllAsync<any>(`
-      SELECT dl.*, d.sync_id AS diet_sync_id
-      FROM daily_logs dl
-      JOIN diets d ON d.id = dl.diet_id
-    `);
-    const meals = await database.getAllAsync<any>(`
-      SELECT m.*, dl.sync_id AS daily_log_sync_id
-      FROM meals m
-      JOIN daily_logs dl ON dl.id = m.daily_log_id
-    `);
-    const cycles = await database.getAllAsync<any>("SELECT * FROM cycles");
-    const cycleCompounds = await database.getAllAsync<any>(`
-      SELECT cc.*, cy.sync_id AS cycle_sync_id, c.type, c.half_life_hours
-      FROM cycle_compounds cc
-      JOIN cycles cy ON cy.id = cc.cycle_id
-      JOIN compounds c ON c.id = cc.compound_id
-    `);
+export const getAllDataForSync = async (selection?: SyncSelection) => {
+  const read = async (collection: SyncCollectionName, sql: string) => {
+    if (!selection) return queryAllStrict<any>(sql);
+    const rows: any[] = [];
+    await forEachSyncBatch([...(selection.get(collection) ?? [])], async ids => {
+      const placeholders = ids.map(() => "?").join(", ");
+      rows.push(...await queryAllStrict<any>(
+        `SELECT * FROM (${sql}) WHERE sync_id IN (${placeholders})`,
+        ...ids,
+      ));
+    });
+    return rows;
+  };
 
-    return {
-      weights,
-      routines,
-      workouts,
-      exercises,
-      exerciseLogs,
-      diets,
-      dailyLogs,
-      meals,
-      cycles,
-      cycleCompounds,
-    };
-  });
+  const weights = await read("weights", "SELECT * FROM weights");
+  const routines = await read("routines", "SELECT * FROM routines");
+  const workouts = await read("workouts", `
+    SELECT w.*, r.sync_id AS routine_sync_id
+    FROM workouts w
+    JOIN routines r ON r.id = w.routine_id
+  `);
+  const exercises = await read("exercises", `
+    SELECT e.*, w.sync_id AS workout_sync_id
+    FROM exercises e
+    JOIN workouts w ON w.id = e.workout_id
+  `);
+  const exerciseLogs = await read("exercise_logs", `
+    SELECT el.*, e.sync_id AS exercise_sync_id
+    FROM exercise_logs el
+    JOIN exercises e ON e.id = el.exercise_id
+  `);
+  const diets = await read("diets", "SELECT * FROM diets");
+  const dailyLogs = await read("daily_logs", `
+    SELECT dl.*, d.sync_id AS diet_sync_id
+    FROM daily_logs dl
+    JOIN diets d ON d.id = dl.diet_id
+  `);
+  const meals = await read("meals", `
+    SELECT m.*, dl.sync_id AS daily_log_sync_id
+    FROM meals m
+    JOIN daily_logs dl ON dl.id = m.daily_log_id
+  `);
+  const cycles = await read("cycles", "SELECT * FROM cycles");
+  const cycleCompounds = await read("cycle_compounds", `
+    SELECT cc.*, cy.sync_id AS cycle_sync_id, c.type, c.half_life_hours
+    FROM cycle_compounds cc
+    JOIN cycles cy ON cy.id = cc.cycle_id
+    JOIN compounds c ON c.id = cc.compound_id
+  `);
+
+  return {
+    weights,
+    routines,
+    workouts,
+    exercises,
+    exerciseLogs,
+    diets,
+    dailyLogs,
+    meals,
+    cycles,
+    cycleCompounds,
+  };
 };
 
 // Sync metadata functions
@@ -1683,16 +1707,21 @@ export const bulkInsertOrUpdate = async <T extends Record<string, any>>(
   const appliedSyncIds: string[] = [];
   const skippedSyncIds: string[] = [];
 
-  await executeTransaction(
+  const applyBatch = (batch: readonly T[]) => executeTransaction(
     `Error bulk inserting/updating ${tableName}:`,
     async (database) => {
       const parentIdsBySyncId = new Map<string, number>();
       if (relationship) {
         const parentTable = TABLE_BY_COLLECTION[relationship.parentCollection];
+        const parentSyncIds = [...new Set(batch.map(record => record[relationship.remoteKey]))];
+        const placeholders = parentSyncIds.map(() => "?").join(", ");
         const parents = await database.getAllAsync<{
           id: number;
           sync_id: string;
-        }>(`SELECT id, sync_id FROM ${parentTable}`);
+        }>(
+          `SELECT id, sync_id FROM ${parentTable} WHERE sync_id IN (${placeholders})`,
+          ...parentSyncIds,
+        );
         parents.forEach(parent => parentIdsBySyncId.set(parent.sync_id, parent.id));
       }
 
@@ -1714,7 +1743,7 @@ export const bulkInsertOrUpdate = async <T extends Record<string, any>>(
         }
       }
 
-      for (const record of records) {
+      for (const record of batch) {
         const normalizedRecord: Record<string, any> = { ...record };
         delete normalizedRecord.id;
         delete normalizedRecord.server_modified_at;
@@ -1842,6 +1871,7 @@ export const bulkInsertOrUpdate = async <T extends Record<string, any>>(
       }
     },
   );
+  await forEachSyncBatch(records, applyBatch);
   return { appliedSyncIds, skippedSyncIds };
 };
 
@@ -1851,27 +1881,20 @@ export const getSyncTombstones = async (): Promise<SyncTombstone[]> =>
   );
 
 export const upsertSyncTombstones = async (tombstones: SyncTombstone[]) => {
-  if (tombstones.length === 0) return;
-  await executeTransaction(
+  await forEachSyncBatch(tombstones, batch => executeTransaction(
     "Error upserting sync tombstones:",
     async database => {
-      for (const tombstone of tombstones) {
-        await database.runAsync(
-          `INSERT INTO sync_tombstones (collection_name, sync_id, deleted_at)
-           VALUES (?, ?, ?)
-           ON CONFLICT(collection_name, sync_id) DO UPDATE SET
-             deleted_at = CASE
-               WHEN excluded.deleted_at > sync_tombstones.deleted_at
-               THEN excluded.deleted_at
-               ELSE sync_tombstones.deleted_at
-             END`,
-          tombstone.collection_name,
-          tombstone.sync_id,
-          tombstone.deleted_at,
-        );
-      }
+      const placeholders = batch.map(() => "(?, ?, ?)").join(", ");
+      await database.runAsync(
+        `INSERT INTO sync_tombstones (collection_name, sync_id, deleted_at)
+         VALUES ${placeholders}
+         ON CONFLICT(collection_name, sync_id) DO UPDATE SET
+           deleted_at = excluded.deleted_at
+         WHERE excluded.deleted_at > sync_tombstones.deleted_at`,
+        ...batch.flatMap(item => [item.collection_name, item.sync_id, item.deleted_at]),
+      );
     },
-  );
+  ));
 };
 
 const DELETE_ORDER: readonly SyncCollectionName[] = [
@@ -1926,11 +1949,10 @@ export const clearSyncOutboxEntries = async (
   entries: (Pick<SyncOutboxEntry, "collection_name" | "sync_id">
     & Partial<Pick<SyncOutboxEntry, "operation" | "changed_at">>)[],
 ) => {
-  if (entries.length === 0) return;
-  await executeTransaction(
+  await forEachSyncBatch(entries, batch => executeTransaction(
     "Error clearing sync outbox entries:",
     async database => {
-      for (const entry of entries) {
+      for (const entry of batch) {
         if (entry.operation && entry.changed_at) {
           await database.runAsync(
             `DELETE FROM sync_outbox
@@ -1951,7 +1973,7 @@ export const clearSyncOutboxEntries = async (
         }
       }
     },
-  );
+  ));
 };
 
 export const saveSyncConflicts = async (

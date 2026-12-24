@@ -20,7 +20,6 @@ import "react-native-reanimated";
 import { Colors } from "@/constants/theme";
 import { useColorScheme } from "@/hooks/use-color-scheme";
 import {
-    bidirectionalSync,
     getFirebaseAuth,
     startFirestoreAutoSync,
     stopFirestoreAutoSync,
@@ -39,30 +38,22 @@ export default function RootLayout() {
     "Plus Jakarta Sans ExtraBold": PlusJakartaSans_800ExtraBold,
   });
   const [isAuthResolved, setIsAuthResolved] = useState(false);
-  const [hasUser, setHasUser] = useState(false);
+  const [userId, setUserId] = useState<string | null>(null);
+  const hasUser = userId !== null;
 
   useEffect(() => {
     const auth = getFirebaseAuth();
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      setHasUser(Boolean(user));
+    return onAuthStateChanged(auth, (user) => {
+      setUserId(user?.uid ?? null);
       setIsAuthResolved(true);
-      if (user) {
-        console.log(
-          "[App] User logged in, starting initial bidirectional sync...",
-        );
-        await bidirectionalSync({ force: true });
-        if (auth.currentUser?.uid === user.uid) {
-          startFirestoreAutoSync();
-        }
-      } else {
-        stopFirestoreAutoSync();
-      }
     });
-    return () => {
-      unsubscribe();
-      stopFirestoreAutoSync();
-    };
   }, []);
+
+  useEffect(() => {
+    if (!fontsLoaded || !userId) return;
+    startFirestoreAutoSync();
+    return stopFirestoreAutoSync;
+  }, [fontsLoaded, userId]);
 
   useEffect(() => {
     if (!fontsLoaded || !isAuthResolved) return;

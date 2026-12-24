@@ -47,7 +47,7 @@ export default function HomeScreen() {
 
   const loadWeights = useCallback(async () => {
     await initDatabase();
-    setWeights(await getWeights());
+    setWeights(await getWeights(2));
   }, []);
 
   useSyncRefresh(loadWeights);
@@ -57,8 +57,7 @@ export default function HomeScreen() {
 
   const weightSummary = useMemo(() => {
     if (weights.length === 0) return null;
-    const sorted = [...weights].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-    const [latest, previous] = sorted;
+    const [latest, previous] = weights;
     return {
       latest,
       delta: previous ? latest.weight - previous.weight : null,

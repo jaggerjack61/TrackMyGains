@@ -58,6 +58,7 @@ import {
   type SyncRecord,
   type SyncTombstone,
 } from '@/services/sync-records';
+import { forEachSyncBatch } from '@/services/sync-batches';
 import { notifySyncCompletion } from '@/services/sync-events';
 
 const firebaseConfig = {
@@ -134,10 +135,10 @@ type SyncDocument = {
   record: SyncRecord;
 };
 
-let syncInterval: ReturnType<typeof setInterval> | null = null;
+let stopAutoSync: (() => void) | null = null;
 let syncInProgress = false;
 let lastSyncAt = 0;
-let appStateSubscription: { remove: () => void } | null = null;
+let lastSyncUserId: string | null = null;
 let permissionDeniedAt = 0;
 
 const getCurrentUserId = () => getFirebaseAuth().currentUser?.uid ?? null;
@@ -200,16 +201,16 @@ const fetchFirestoreCollection = async (
     : await getDocs(collectionRef);
   let nextCursor = cursorMillis;
   const unstampedDocumentIds: string[] = [];
-  const records = snapshot.docs.map(documentSnapshot => {
-    const data = documentSnapshot.data();
-    const serverModifiedAt = timestampMillis(data.server_modified_at);
-    if (serverModifiedAt > nextCursor) nextCursor = serverModifiedAt;
-    if (serverModifiedAt === 0) unstampedDocumentIds.push(documentSnapshot.id);
-    return normalizeRemoteRecord(
-      collectionName,
-      documentSnapshot.id,
-      data,
-    );
+  const records: SyncRecord[] = [];
+  await forEachSyncBatch(snapshot.docs, batch => {
+    assertSameAuthenticatedUser(userId);
+    for (const documentSnapshot of batch) {
+      const data = documentSnapshot.data();
+      const serverModifiedAt = timestampMillis(data.server_modified_at);
+      if (serverModifiedAt > nextCursor) nextCursor = serverModifiedAt;
+      if (serverModifiedAt === 0) unstampedDocumentIds.push(documentSnapshot.id);
+      records.push(normalizeRemoteRecord(collectionName, documentSnapshot.id, data));
+    }
   });
 
   return {
@@ -228,20 +229,23 @@ const fetchRemoteTombstones = async (
     collection(firestore, 'users', userId, TOMBSTONE_COLLECTION),
   );
   const tombstones: SyncTombstone[] = [];
-  for (const documentSnapshot of snapshot.docs) {
-    const data = documentSnapshot.data();
-    if (
-      typeof data.collection_name !== 'string'
-      || !isSyncCollectionName(data.collection_name)
-      || typeof data.sync_id !== 'string'
-      || typeof data.deleted_at !== 'string'
-    ) continue;
-    tombstones.push({
-      collection_name: data.collection_name,
-      sync_id: data.sync_id,
-      deleted_at: data.deleted_at,
-    });
-  }
+  await forEachSyncBatch(snapshot.docs, batch => {
+    assertSameAuthenticatedUser(userId);
+    for (const documentSnapshot of batch) {
+      const data = documentSnapshot.data();
+      if (
+        typeof data.collection_name !== 'string'
+        || !isSyncCollectionName(data.collection_name)
+        || typeof data.sync_id !== 'string'
+        || typeof data.deleted_at !== 'string'
+      ) continue;
+      tombstones.push({
+        collection_name: data.collection_name,
+        sync_id: data.sync_id,
+        deleted_at: data.deleted_at,
+      });
+    }
+  });
   return tombstones;
 };
 
@@ -251,6 +255,7 @@ const commitRecordBatches = async (
   documents: SyncDocument[],
 ) => {
   for (let index = 0; index < documents.length; index += MAX_BATCH_SIZE) {
+    assertSameAuthenticatedUser(userId);
     const batch = writeBatch(firestore);
     for (const item of documents.slice(index, index + MAX_BATCH_SIZE)) {
       batch.set(
@@ -284,6 +289,7 @@ const stampLegacyRemoteDocuments = async (
     })),
   );
   for (let index = 0; index < documents.length; index += MAX_BATCH_SIZE) {
+    assertSameAuthenticatedUser(userId);
     const batch = writeBatch(firestore);
     for (const item of documents.slice(index, index + MAX_BATCH_SIZE)) {
       batch.set(
@@ -308,6 +314,7 @@ const commitTombstones = async (
   tombstones: SyncTombstone[],
 ) => {
   for (let index = 0; index < tombstones.length; index += MAX_BATCH_SIZE) {
+    assertSameAuthenticatedUser(userId);
     const batch = writeBatch(firestore);
     for (const tombstone of tombstones.slice(index, index + MAX_BATCH_SIZE)) {
       batch.set(
@@ -332,6 +339,7 @@ const deleteTombstonedRemoteRecords = async (
   tombstones: SyncTombstone[],
 ) => {
   for (let index = 0; index < tombstones.length; index += MAX_BATCH_SIZE) {
+    assertSameAuthenticatedUser(userId);
     const batch = writeBatch(firestore);
     for (const tombstone of tombstones.slice(index, index + MAX_BATCH_SIZE)) {
       batch.delete(doc(
@@ -405,6 +413,11 @@ export const bidirectionalSync = async (options?: {
   const userId = getCurrentUserId();
   if (!userId) return { status: 'unauthenticated' };
   if (syncInProgress) return { status: 'busy' };
+  if (userId !== lastSyncUserId) {
+    lastSyncUserId = userId;
+    lastSyncAt = 0;
+    permissionDeniedAt = 0;
+  }
   if (!force && Date.now() - lastSyncAt < MIN_SYNC_INTERVAL_MS) {
     return { status: 'skipped' };
   }
@@ -463,13 +476,18 @@ export const bidirectionalSync = async (options?: {
       remoteTombstones,
       remoteResults as RemoteCollectionResult[],
     );
-    const tombstoneKeys = new Set(
-      mergedTombstones.map(tombstone =>
-        tombstoneKey(tombstone.collection_name, tombstone.sync_id),
-      ),
-    );
-    const localData = await getAllDataForSync();
     const outbox = await getSyncOutboxEntries();
+    const requestedIds = new Map<SyncCollectionName, Set<string>>();
+    for (const { collectionName, records } of remoteResults) {
+      const ids = new Set(records.map(record => record.sync_id));
+      for (const entry of outbox) {
+        if (entry.collection_name === collectionName && entry.operation === 'upsert') {
+          ids.add(entry.sync_id);
+        }
+      }
+      if (ids.size) requestedIds.set(collectionName, ids);
+    }
+    const localData = requestedIds.size ? await getAllDataForSync(requestedIds) : null;
     const deletionEntries = outbox.filter((entry: SyncOutboxEntry) =>
       entry.operation === 'delete',
     );
@@ -483,6 +501,11 @@ export const bidirectionalSync = async (options?: {
     for (const result of remoteResults as RemoteCollectionResult[]) {
       assertSameAuthenticatedUser(userId);
       const collectionName = result.collectionName;
+      if (!localData || !requestedIds.has(collectionName)) {
+        stats.pushed[collectionName] = 0;
+        stats.pulled[collectionName] = 0;
+        continue;
+      }
       const collectionOutboxEntries = outbox.filter(entry =>
         entry.collection_name === collectionName,
       );
@@ -495,12 +518,10 @@ export const bidirectionalSync = async (options?: {
           .filter(tombstone => tombstone.collection_name === collectionName)
           .map(tombstone => tombstone.sync_id),
       );
-      const reconciliation = reconcileCollection(
+      const reconciliation = await reconcileCollection(
         collectionName,
         getLocalRecords(localData, collectionName),
-        result.records.filter(record =>
-          !tombstoneKeys.has(tombstoneKey(collectionName, record.sync_id)),
-        ),
+        result.records,
         pendingSyncIds,
         tombstonedSyncIds,
       );
@@ -510,12 +531,14 @@ export const bidirectionalSync = async (options?: {
         record,
       }));
       await commitRecordBatches(firestore, userId, documents);
+      assertSameAuthenticatedUser(userId);
       const pullResult = await bulkInsertOrUpdate(
         collectionName,
         reconciliation.pull,
         collectionOutboxEntries,
         reconciliation.conflictLosers,
       );
+      assertSameAuthenticatedUser(userId);
       await clearSyncOutboxEntries(pendingEntries);
       stats.conflicts += reconciliation.conflicts;
       stats.pushed[collectionName] = reconciliation.push.length
@@ -557,42 +580,51 @@ export const bidirectionalSync = async (options?: {
 
 export const startFirestoreAutoSync = () => {
   stopFirestoreAutoSync();
+  const userId = getCurrentUserId();
+  if (!userId) return;
 
+  let interval: ReturnType<typeof setInterval> | undefined;
+  let frame: number | undefined;
+  let idle: number | undefined;
   const runSync = () => {
-    void bidirectionalSync();
+    if (getCurrentUserId() === userId) void bidirectionalSync();
   };
   const startInterval = () => {
-    if (!syncInterval) {
-      syncInterval = setInterval(runSync, AUTO_SYNC_INTERVAL_MS);
-    }
+    if (interval !== undefined) return;
+    interval = setInterval(runSync, AUTO_SYNC_INTERVAL_MS);
+    frame = requestAnimationFrame(() => {
+      frame = undefined;
+      if (typeof requestIdleCallback === 'function') {
+        idle = requestIdleCallback(runSync, { timeout: 2000 });
+      } else {
+        frame = requestAnimationFrame(runSync);
+      }
+    });
   };
   const stopInterval = () => {
-    if (!syncInterval) return;
-    clearInterval(syncInterval);
-    syncInterval = null;
+    clearInterval(interval);
+    interval = undefined;
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    if (idle !== undefined) cancelIdleCallback(idle);
+    frame = undefined;
+    idle = undefined;
   };
 
   if (AppState.currentState === 'active') startInterval();
-  appStateSubscription = AppState.addEventListener(
+  const subscription = AppState.addEventListener(
     'change',
     (state: AppStateStatus) => {
-      if (state === 'active') {
-        startInterval();
-        runSync();
-      } else {
-        stopInterval();
-      }
+      if (state === 'active') startInterval();
+      else stopInterval();
     },
   );
+  stopAutoSync = () => {
+    stopInterval();
+    subscription.remove();
+  };
 };
 
 export const stopFirestoreAutoSync = () => {
-  if (syncInterval) {
-    clearInterval(syncInterval);
-    syncInterval = null;
-  }
-  if (appStateSubscription) {
-    appStateSubscription.remove();
-    appStateSubscription = null;
-  }
+  stopAutoSync?.();
+  stopAutoSync = null;
 };

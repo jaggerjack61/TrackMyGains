@@ -20,8 +20,8 @@ const weight = (
 });
 
 describe('reconcileCollection', () => {
-  it('pushes independently created records with distinct stable IDs', () => {
-    const result = reconcileCollection(
+  it('pushes independently created records with distinct stable IDs', async () => {
+    const result = await reconcileCollection(
       'weights',
       [weight('uuid:device-b', 91)],
       [weight('uuid:device-a', 90)],
@@ -33,8 +33,26 @@ describe('reconcileCollection', () => {
     expect(result.pull.map(record => record.sync_id)).toEqual(['uuid:device-a']);
   });
 
-  it('never pulls a record covered by a tombstone', () => {
-    const result = reconcileCollection(
+  it('yields between batches and handles a pending record in the last batch only once', async () => {
+    const remote = Array.from({ length: 401 }, (_, index) => weight(String(index), 91));
+    let yielded = false;
+    setTimeout(() => { yielded = true; }, 0);
+    const result = await reconcileCollection(
+      'weights',
+      [weight('400', 90), weight('local', 95)],
+      remote,
+      new Set(['400', 'local']),
+      new Set(['200']),
+    );
+
+    expect(yielded).toBe(true);
+    expect(result.pull).toHaveLength(400);
+    expect(result.conflictLosers).toEqual([weight('400', 90)]);
+    expect(result.push).toEqual([weight('local', 95)]);
+  });
+
+  it('never pulls a record covered by a tombstone', async () => {
+    const result = await reconcileCollection(
       'weights',
       [],
       [weight('uuid:deleted', 90)],
@@ -45,8 +63,8 @@ describe('reconcileCollection', () => {
     expect(result.pull).toEqual([]);
   });
 
-  it('uses the remote record as deterministic winner for equal-time conflicts', () => {
-    const result = reconcileCollection(
+  it('uses the remote record as deterministic winner for equal-time conflicts', async () => {
+    const result = await reconcileCollection(
       'weights',
       [weight('uuid:same', 90)],
       [weight('uuid:same', 91)],
@@ -58,8 +76,8 @@ describe('reconcileCollection', () => {
     expect(result.pull[0]).toMatchObject({ weight: 91 });
   });
 
-  it('exposes the losing local version as a conflict loser for preservation', () => {
-    const result = reconcileCollection(
+  it('exposes the losing local version as a conflict loser for preservation', async () => {
+    const result = await reconcileCollection(
       'weights',
       [weight('uuid:same', 90)],
       [weight('uuid:same', 91)],
@@ -74,15 +92,15 @@ describe('reconcileCollection', () => {
     });
   });
 
-  it('does not report conflict losers for fresh pulls or local wins', () => {
-    const pulled = reconcileCollection(
+  it('does not report conflict losers for fresh pulls or local wins', async () => {
+    const pulled = await reconcileCollection(
       'weights',
       [],
       [weight('uuid:remote-only', 91)],
       new Set(),
       new Set(),
     );
-    const won = reconcileCollection(
+    const won = await reconcileCollection(
       'weights',
       [weight('uuid:local-wins', 92, '2026-08-01T10:00:00.000Z')],
       [weight('uuid:local-wins', 91, '2026-07-31T10:00:00.000Z')],

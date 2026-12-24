@@ -8,6 +8,7 @@ import {
   type SyncCollectionName,
   type SyncConflictRecord,
   type SyncOutboxEntry,
+  type SyncSelection,
   type SyncTombstone,
 } from './sync-records';
 
@@ -305,7 +306,10 @@ const weights = {
 };
 
 export const addWeight = weights.add;
-export const getWeights = weights.list;
+export const getWeights = async (limit = -1) => {
+  const rows = await weights.list();
+  return limit < 0 ? rows : rows.slice(0, limit);
+};
 export const deleteWeight = weights.remove;
 
 const routines = {
@@ -952,7 +956,12 @@ export const getCycleCompounds = cycleCompounds.list;
 export const addCycleCompound = cycleCompounds.add;
 export const deleteCycleCompound = cycleCompounds.remove;
 
-export const getAllDataForSync = async () => {
+export const getAllDataForSync = async (selection?: SyncSelection) => {
+  const selected = (collection: SyncCollectionName, rows: any[]) => {
+    if (!selection) return rows;
+    const ids = selection.get(collection);
+    return ids ? rows.filter(row => ids.has(row.sync_id)) : [];
+  };
   await initDatabase();
   const compounds = await getCompounds();
   const compoundsById = new Map(compounds.map(compound => [compound.id, compound]));
@@ -968,7 +977,7 @@ export const getAllDataForSync = async () => {
   const dietSyncIds = new Map(diets.map(record => [record.id, record.sync_id]));
   const dailyLogSyncIds = new Map(dailyLogs.map(record => [record.id, record.sync_id]));
   const cycleSyncIds = new Map(cycles.map(record => [record.id, record.sync_id]));
-  const cycleCompounds = loadArray<any>(STORAGE_KEYS.cycleCompounds).map(record => {
+  const cycleCompounds = selected('cycle_compounds', loadArray<any>(STORAGE_KEYS.cycleCompounds)).map(record => {
     const compound = compoundsById.get(record.compound_id);
     return compound
       ? {
@@ -981,30 +990,30 @@ export const getAllDataForSync = async () => {
   });
 
   return {
-    weights: loadArray<any>(STORAGE_KEYS.weights),
-    routines,
-    workouts: workouts.map(record => ({
+    weights: selected('weights', loadArray<any>(STORAGE_KEYS.weights)),
+    routines: selected('routines', routines),
+    workouts: selected('workouts', workouts).map(record => ({
       ...record,
       routine_sync_id: routineSyncIds.get(record.routine_id),
     })),
-    exercises: exercises.map(record => ({
+    exercises: selected('exercises', exercises).map(record => ({
       ...record,
       workout_sync_id: workoutSyncIds.get(record.workout_id),
     })),
-    exerciseLogs: loadArray<any>(STORAGE_KEYS.exerciseLogs).map(record => ({
+    exerciseLogs: selected('exercise_logs', loadArray<any>(STORAGE_KEYS.exerciseLogs)).map(record => ({
       ...record,
       exercise_sync_id: exerciseSyncIds.get(record.exercise_id),
     })),
-    diets,
-    dailyLogs: dailyLogs.map(record => ({
+    diets: selected('diets', diets),
+    dailyLogs: selected('daily_logs', dailyLogs).map(record => ({
       ...record,
       diet_sync_id: dietSyncIds.get(record.diet_id),
     })),
-    meals: loadArray<any>(STORAGE_KEYS.meals).map(record => ({
+    meals: selected('meals', loadArray<any>(STORAGE_KEYS.meals)).map(record => ({
       ...record,
       daily_log_sync_id: dailyLogSyncIds.get(record.daily_log_id),
     })),
-    cycles,
+    cycles: selected('cycles', cycles),
     cycleCompounds,
   };
 };
